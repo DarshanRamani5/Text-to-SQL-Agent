@@ -1,5 +1,5 @@
 """
-Schema Retriever — queries ChromaDB to get relevant table schemas.
+Schema Retriever — queries Qdrant to get relevant table schemas.
 
 Called by schema_retriever_node before every SQL generation attempt.
 """
@@ -7,89 +7,90 @@ Called by schema_retriever_node before every SQL generation attempt.
 import logging
 from functools import lru_cache
 
-import chromadb
-from chromadb.utils import embedding_functions
-from chromadb.config import Settings
+from qdrant_client import QdrantClient
+from sentence_transformers import SentenceTransformer
 
 from backend.config import (
-    CHROMA_PERSIST_DIR,
-    CHROMA_COLLECTION_NAME,
+    QDRANT_URL,
+    QDRANT_API_KEY,
+    QDRANT_COLLECTION_NAME,
     SCHEMA_CHUNKS_TO_RETRIEVE,
 )
 
 logger = logging.getLogger(__name__)
 
-# Mute ChromaDB telemetry noise — posthog client has a known bug in chromadb 0.5.x
-logging.getLogger("chromadb.telemetry.product.posthog").setLevel(logging.CRITICAL)
+
+@lru_cache(maxsize=1)
+def _get_qdrant_client():
+    if not QDRANT_URL:
+        raise RuntimeError("QDRANT_URL is missing in .env! Cannot connect to vector store.")
+    return QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
 
 
 @lru_cache(maxsize=1)
-def _get_collection():
-    """
-    Returns a cached ChromaDB collection handle.
-    lru_cache ensures we only open the DB once per process.
-    Always uses SentenceTransformers all-MiniLM-L6-v2 (free, runs locally).
-    """
-    client = chromadb.PersistentClient(
-        path=CHROMA_PERSIST_DIR,
-        settings=Settings(anonymized_telemetry=False)
-    )
-
-    emb_fn = embedding_functions.SentenceTransformerEmbeddingFunction(
-        model_name="all-MiniLM-L6-v2"
-    )
-
-    return client.get_or_create_collection(
-        name=CHROMA_COLLECTION_NAME,
-        embedding_function=emb_fn,
-        metadata={"hnsw:space": "cosine"},
-    )
+def _get_embedding_model():
+    return SentenceTransformer("all-MiniLM-L6-v2")
 
 
 def get_schema_context(query: str, n_results: int = SCHEMA_CHUNKS_TO_RETRIEVE) -> str:
     """
     Retrieve the most relevant table schema chunks for a natural language query.
-
-    Args:
-        query:     The user's plain-English question.
-        n_results: How many schema chunks to retrieve (default from config).
-
-    Returns:
-        A single formatted string with all retrieved schema chunks,
-        ready to be injected into the LLM prompt.
     """
-    collection = _get_collection()
+    client = _get_qdrant_client()
+    model = _get_embedding_model()
 
-    # Clamp n_results to actual collection size
-    total = collection.count()
+    try:
+        # Check if collection exists
+        client.get_collection(QDRANT_COLLECTION_NAME)
+    except Exception:
+        raise RuntimeError(
+            "Qdrant schema store is empty. "
+            "Please upload a database first."
+        )
+
+    # Count points
+    count_result = client.count(collection_name=QDRANT_COLLECTION_NAME)
+    total = count_result.count
     if total == 0:
         raise RuntimeError(
-            "ChromaDB schema store is empty. "
-            "Run `python -m scripts.index_schema` first."
+            "Qdrant schema store is empty. "
+            "Please upload a database first."
         )
+
     n_results = min(n_results, total)
 
-    results = collection.query(
-        query_texts=[query],
-        n_results=n_results,
-        include=["documents", "metadatas", "distances"],
-    )
+    query_vector = model.encode(query).tolist()
 
-    docs = results["documents"][0]       # list of schema chunk strings
-    dists = results["distances"][0]      # cosine distances (lower = more similar)
+    search_result = client.query_points(
+        collection_name=QDRANT_COLLECTION_NAME,
+        query=query_vector,
+        limit=n_results,
+    ).points
+
+    docs = [hit.payload.get("document", "") for hit in search_result if hit.payload]
+    dists = [hit.score for hit in search_result]
 
     logger.debug(
-        "Retrieved %d schema chunks for query '%s'. Distances: %s",
+        "Retrieved %d schema chunks for query '%s'. Scores: %s",
         len(docs), query, [f"{d:.3f}" for d in dists],
     )
 
-    # Join all retrieved chunks with a clear separator
     formatted = "\n\n---\n\n".join(docs)
     return formatted
 
 
 def list_indexed_tables() -> list[str]:
     """Return the names of all tables currently in the schema store."""
-    collection = _get_collection()
-    result = collection.get(include=["metadatas"])
-    return [m["table_name"] for m in result["metadatas"]]
+    client = _get_qdrant_client()
+    try:
+        # Fetch all points (assuming reasonably small schema < 100 tables)
+        res = client.scroll(
+            collection_name=QDRANT_COLLECTION_NAME,
+            limit=100,
+            with_payload=True,
+            with_vectors=False
+        )
+        points, _ = res
+        return [p.payload["table_name"] for p in points if p.payload]
+    except Exception:
+        return []

@@ -16,12 +16,12 @@ Node flow:
 import re
 import json
 import logging
+import os
 from typing import Any
 
 from langchain_core.messages import SystemMessage, HumanMessage
 
 from backend.config import (
-    LLM_MODEL,
     LLM_TEMPERATURE,
     MAX_RETRIES,
     SCHEMA_CHUNKS_TO_RETRIEVE,
@@ -29,6 +29,10 @@ from backend.config import (
     GEMINI_MODEL,
     OPENROUTER_API_KEY,
     OPENROUTER_BASE_URL,
+    OPENROUTER_MODEL,
+    GROQ_API_KEY,
+    GROQ_BASE_URL,
+    GROQ_MODEL,
 )
 from backend.agent.state import AgentState
 from backend.agent.prompts import (
@@ -43,128 +47,87 @@ from backend.db.executor import execute_sql
 
 logger = logging.getLogger(__name__)
 
-# ── Free model fallback chain (OpenRouter — only used if Gemini fails) ─────────
-FREE_MODEL_CHAIN = [
-    "meta-llama/llama-3.3-70b-instruct:free",
-    "google/gemma-3-27b-it:free",
-    "google/gemma-4-31b-it:free",
-    "nousresearch/hermes-3-llama-3.1-405b:free",
-    "meta-llama/llama-3.2-3b-instruct:free",
-]
-
-# Module-level cache — stores the index of the last working fallback model
-_working_model_idx: int = 0
-
-# Module-level cache — skip Gemini until this timestamp (avoids hammering rate-limited API)
-_gemini_skip_until: float = 0.0
-
-# Module-level cache — reuse Gemini LLM instance across calls
-_cached_gemini_llm = None
+# Module-level cache — skip rate-limited providers for 60s
+_provider_skip_until = {
+    "gemini": 0.0,
+    "groq": 0.0,
+    "openrouter": 0.0,
+}
 
 
 def _make_gemini_llm():
-    """Construct (or reuse cached) ChatGoogleGenerativeAI instance."""
-    global _cached_gemini_llm
-    if _cached_gemini_llm is not None:
-        return _cached_gemini_llm
-
+    """Construct ChatGoogleGenerativeAI instance."""
     import os
-    from dotenv import load_dotenv
-    load_dotenv(override=True)
-
     from langchain_google_genai import ChatGoogleGenerativeAI
-
+    
     api_key = os.getenv("GOOGLE_API_KEY", GOOGLE_API_KEY)
     model = os.getenv("GEMINI_MODEL", GEMINI_MODEL)
-
     if not api_key:
         raise ValueError("GOOGLE_API_KEY not set")
-
-    _cached_gemini_llm = ChatGoogleGenerativeAI(
-        model=model,
-        google_api_key=api_key,
-        temperature=float(os.getenv("LLM_TEMPERATURE", str(LLM_TEMPERATURE))),
-        max_retries=2,  # 2 attempts — handles transient 503s, but fails fast for persistent errors
+    return ChatGoogleGenerativeAI(
+        model=model, google_api_key=api_key, 
+        temperature=float(os.getenv("LLM_TEMPERATURE", str(LLM_TEMPERATURE))), max_retries=0
     )
-    return _cached_gemini_llm
 
 
-def _make_openrouter_llm(model: str):
-    """Construct a ChatOpenAI pointed at OpenRouter with the given model (free fallback)."""
-    import os
-    from dotenv import load_dotenv
-    load_dotenv(override=True)
-
-    api_key = os.getenv("OPENROUTER_API_KEY", OPENROUTER_API_KEY)
-    if not api_key:
-        raise ValueError("OPENROUTER_API_KEY not set — skipping OpenRouter fallback")
-
+def _make_openai_compatible_llm(api_key: str, base_url: str, model: str):
+    """Construct a generic ChatOpenAI instance for Groq, OpenRouter, Together, etc."""
     from langchain_openai import ChatOpenAI
-
+    if not api_key:
+        raise ValueError(f"API key missing for {base_url}")
     return ChatOpenAI(
-        model=model,
-        temperature=float(os.getenv("LLM_TEMPERATURE", str(LLM_TEMPERATURE))),
-        openai_api_key=api_key,
-        openai_api_base=os.getenv("OPENROUTER_BASE_URL", OPENROUTER_BASE_URL),
+        model=model, temperature=float(os.getenv("LLM_TEMPERATURE", str(LLM_TEMPERATURE))),
+        openai_api_key=api_key, openai_api_base=base_url, max_retries=0
     )
 
 
 def _invoke_with_fallback(messages: list, caller: str = "agent"):
     """
-    Try Gemini first. If it fails, fall back through the OpenRouter free model chain.
-    Returns the LLM response content string and the model name used.
+    Try LLM providers in order: Gemini -> Groq -> OpenRouter.
+    If a provider is rate limited, skip it for 60 seconds.
     """
-    global _working_model_idx, _gemini_skip_until
-
+    global _provider_skip_until
     import time
+    import os
 
-    # ── Attempt 1: Gemini (skip if recently rate-limited) ─────────────────
-    if time.time() >= _gemini_skip_until:
+    providers = [
+        ("gemini", _make_gemini_llm),
+        ("groq", lambda: _make_openai_compatible_llm(os.getenv("GROQ_API_KEY", GROQ_API_KEY), os.getenv("GROQ_BASE_URL", GROQ_BASE_URL), os.getenv("GROQ_MODEL", GROQ_MODEL))),
+        ("openrouter", lambda: _make_openai_compatible_llm(os.getenv("OPENROUTER_API_KEY", OPENROUTER_API_KEY), os.getenv("OPENROUTER_BASE_URL", OPENROUTER_BASE_URL), os.getenv("OPENROUTER_MODEL", OPENROUTER_MODEL))),
+    ]
+
+    for provider_name, make_llm_func in providers:
+        # Skip if recently rate-limited
+        if time.time() < _provider_skip_until[provider_name]:
+            logger.info("[%s] Skipping %s (rate-limited, will retry in %.0fs)", caller, provider_name, _provider_skip_until[provider_name] - time.time())
+            continue
+            
         try:
-            llm = _make_gemini_llm()
+            llm = make_llm_func()
             response = llm.invoke(messages)
-            model_name = f"gemini ({llm.model})"
-            logger.info("[%s] Gemini succeeded (%s)", caller, llm.model)
-            return response.content, model_name
+            
+            # Extract actual model name safely
+            actual_model = getattr(llm, "model", getattr(llm, "model_name", "unknown"))
+            logger.info("[%s] %s succeeded (%s)", caller, provider_name, actual_model)
+            return response.content, f"{provider_name} ({actual_model})"
+            
+        except ValueError as e:
+            # Missing API key - silently skip to next provider
+            logger.debug("[%s] Skipping %s: %s", caller, provider_name, e)
+            continue
         except Exception as e:
             err_str = str(e)
-            logger.warning("[%s] Gemini failed: %s — falling back to OpenRouter free models", caller, e)
-            # If rate-limited (429), skip Gemini for 60 seconds to avoid wasting quota
-            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                _gemini_skip_until = time.time() + 60
-                logger.warning("[%s] Gemini rate-limited — skipping for 60s", caller)
-    else:
-        logger.info("[%s] Skipping Gemini (rate-limited, will retry in %.0fs)", caller, _gemini_skip_until - time.time())
-
-    # ── Attempt 2+: OpenRouter free chain ──────────────────────────────────
-    for idx in range(_working_model_idx, len(FREE_MODEL_CHAIN)):
-        model = FREE_MODEL_CHAIN[idx]
-        try:
-            llm = _make_openrouter_llm(model)
-            response = llm.invoke(messages)
-            _working_model_idx = idx  # cache the working model
-            logger.info("[%s] OpenRouter model %s succeeded", caller, model)
-            return response.content, model
-        except Exception as e:
-            logger.warning("[%s] OpenRouter model %s failed: %s", caller, model, e)
-            continue
-
-    # ── Wrap around from the beginning if we started mid-chain ─────────────
-    for idx in range(0, _working_model_idx):
-        model = FREE_MODEL_CHAIN[idx]
-        try:
-            llm = _make_openrouter_llm(model)
-            response = llm.invoke(messages)
-            _working_model_idx = idx
-            logger.info("[%s] OpenRouter model %s succeeded (wrap-around)", caller, model)
-            return response.content, model
-        except Exception as e:
-            logger.warning("[%s] OpenRouter model %s failed: %s", caller, model, e)
+            logger.warning("[%s] %s failed: %s", caller, provider_name, e)
+            
+            # If rate-limited or quota exhausted, back off for 60 seconds
+            if any(term in err_str for term in ["429", "RESOURCE_EXHAUSTED", "rate_limit_exceeded"]):
+                _provider_skip_until[provider_name] = time.time() + 60
+                logger.warning("[%s] %s rate-limited — skipping for 60s", caller, provider_name)
             continue
 
     raise RuntimeError(
-        "All LLM providers exhausted (Gemini + all OpenRouter free models). "
-        "Check your GOOGLE_API_KEY or OPENROUTER_API_KEY in .env."
+        "All configured LLM providers (Gemini, Groq, OpenRouter) were exhausted or misconfigured. "
+        "Please check your API keys in the .env file."
     )
 
 
@@ -181,8 +144,8 @@ def _extract_sql(raw: str) -> str:
 # ── Node 1: Schema RAG ─────────────────────────────────────────────────────────
 def schema_retriever_node(state: AgentState) -> AgentState:
     """
-    Query ChromaDB to retrieve the most relevant table schemas
-    for the user's question.
+    Query Qdrant to retrieve the most relevant table schemas
+    based on the user's natural language question.
     """
     logger.info("[Node] schema_retriever")
     query = state["user_query"]
@@ -196,7 +159,7 @@ def schema_retriever_node(state: AgentState) -> AgentState:
     state["steps"].append({
         "node": "Schema Retriever",
         "thought": f"I need to find tables relevant to: '{query}'",
-        "action": f"Queried ChromaDB vector store (top {SCHEMA_CHUNKS_TO_RETRIEVE} chunks)",
+        "action": f"Queried Qdrant vector store (top {SCHEMA_CHUNKS_TO_RETRIEVE} chunks)",
         "observation": f"Retrieved schema context ({len(schema_context)} chars):\n{schema_context[:400]}...",
     })
     return state

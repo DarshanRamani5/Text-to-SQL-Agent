@@ -2,7 +2,7 @@
 Schema Indexer — one-time setup script.
 
 Reads every table's structure from SQLite (using PRAGMA commands),
-builds rich schema chunks, then embeds and stores them in ChromaDB.
+builds rich schema chunks, embeds them, and stores them in Qdrant.
 
 Run once:
     python -m scripts.index_schema
@@ -11,20 +11,18 @@ Run once:
 import logging
 from typing import List
 
-import chromadb
-from chromadb.utils import embedding_functions
-from chromadb.config import Settings
+from qdrant_client import QdrantClient
+from qdrant_client.http import models
+from sentence_transformers import SentenceTransformer
 
 from backend.config import (
-    CHROMA_PERSIST_DIR,
-    CHROMA_COLLECTION_NAME,
+    QDRANT_URL,
+    QDRANT_API_KEY,
+    QDRANT_COLLECTION_NAME,
 )
 from backend.db.connection import get_connection
 
 logger = logging.getLogger(__name__)
-
-# Mute ChromaDB telemetry noise — posthog client has a known bug in chromadb 0.5.x
-logging.getLogger("chromadb.telemetry.product.posthog").setLevel(logging.CRITICAL)
 
 
 def _get_all_tables() -> List[str]:
@@ -108,50 +106,75 @@ def _build_schema_chunk(table_name: str) -> str:
 
 def build_schema_index(force: bool = False) -> None:
     """
-    Index all SQLite tables into ChromaDB.
+    Index all SQLite tables into Qdrant Cloud.
 
     Args:
         force: If True, deletes and rebuilds the collection from scratch.
     """
-    client = chromadb.PersistentClient(
-        path=CHROMA_PERSIST_DIR,
-        settings=Settings(anonymized_telemetry=False)
+    if not QDRANT_URL:
+        raise ValueError("QDRANT_URL is missing in .env! Please create a Qdrant Cloud account, get your cluster URL and API key, and add them to the .env file.")
+
+    client = QdrantClient(
+        url=QDRANT_URL,
+        api_key=QDRANT_API_KEY,
     )
 
-    logger.info("Using HuggingFace all-MiniLM-L6-v2 (free, runs locally)")
-    emb_fn = embedding_functions.SentenceTransformerEmbeddingFunction(
-        model_name="all-MiniLM-L6-v2"
-    )
+    logger.info("Loading SentenceTransformer model 'all-MiniLM-L6-v2'...")
+    model = SentenceTransformer("all-MiniLM-L6-v2")
+    vector_size = model.get_sentence_embedding_dimension()
 
     if force:
         try:
-            client.delete_collection(CHROMA_COLLECTION_NAME)
-            logger.info("Deleted existing collection '%s'", CHROMA_COLLECTION_NAME)
+            client.delete_collection(QDRANT_COLLECTION_NAME)
+            logger.info("Deleted existing collection '%s'", QDRANT_COLLECTION_NAME)
         except Exception:
             pass
 
-    collection = client.get_or_create_collection(
-        name=CHROMA_COLLECTION_NAME,
-        embedding_function=emb_fn,
-        metadata={"hnsw:space": "cosine"},
-    )
+    # Ensure collection exists
+    try:
+        client.get_collection(QDRANT_COLLECTION_NAME)
+    except Exception:
+        client.create_collection(
+            collection_name=QDRANT_COLLECTION_NAME,
+            vectors_config=models.VectorParams(
+                size=vector_size, distance=models.Distance.COSINE
+            ),
+        )
+        logger.info("Created new collection '%s'", QDRANT_COLLECTION_NAME)
 
     tables = _get_all_tables()
     logger.info("Found %d tables to index: %s", len(tables), tables)
 
-    documents, ids, metadatas = [], [], []
+    if not tables:
+        logger.warning("No tables found to index!")
+        return
+
+    documents, metadatas = [], []
     for table in tables:
         chunk = _build_schema_chunk(table)
         documents.append(chunk)
-        ids.append(f"schema_{table}")
-        metadatas.append({"table_name": table})
+        metadatas.append({"table_name": table, "document": chunk})
         logger.debug("Built schema chunk for '%s'", table)
 
-    if documents:
-        collection.upsert(documents=documents, ids=ids, metadatas=metadatas)
-        logger.info("✅ Indexed %d schema chunks into ChromaDB.", len(documents))
-    else:
-        logger.warning("No tables found to index!")
+    # Compute embeddings
+    logger.info("Computing embeddings for %d tables...", len(documents))
+    embeddings = model.encode(documents).tolist()
+
+    # Upload to Qdrant
+    points = [
+        models.PointStruct(
+            id=idx,
+            vector=embedding,
+            payload=metadata
+        )
+        for idx, (embedding, metadata) in enumerate(zip(embeddings, metadatas))
+    ]
+
+    client.upsert(
+        collection_name=QDRANT_COLLECTION_NAME,
+        points=points,
+    )
+    logger.info("✅ Indexed %d schema chunks into Qdrant Cloud.", len(documents))
 
 
 if __name__ == "__main__":

@@ -21,6 +21,11 @@ st.set_page_config(
 # ── Custom CSS (Catppuccin & Glassmorphism) ────────────────────────────────────
 st.markdown("""
 <style>
+/* Hide Streamlit Header (Deploy button, Menu, etc.) */
+[data-testid="stHeader"] {
+    display: none !important;
+}
+
 /* Base theme overrides */
 .stApp {
     background-color: #11111b;
@@ -172,20 +177,34 @@ with st.sidebar:
     
     st.divider()
     
-    st.markdown("<h3 style='color:#cdd6f4;'>🗄️ Schema Context</h3>", unsafe_allow_html=True)
-    if not st.session_state.schema_tables:
-        if st.button("Refresh Schema", use_container_width=True):
-            try:
-                res = requests.get(f"{API_BASE}/tables", timeout=5).json()
-                st.session_state.schema_tables = res.get("tables", [])
-                st.rerun()
-            except Exception as e:
-                st.error("Could not reach API")
-    else:
-        # Display schema tables neatly
-        with st.expander("Active Tables", expanded=True):
+    st.markdown("<h3 style='color:#cdd6f4;'>🗄️ Database</h3>", unsafe_allow_html=True)
+    uploaded_file = st.file_uploader("Upload SQLite Database", type=["sqlite", "db"])
+    
+    if uploaded_file is not None:
+        if st.button("Upload & Index", use_container_width=True, type="primary"):
+            with st.spinner("Uploading and indexing to Qdrant..."):
+                try:
+                    files = {"file": (uploaded_file.name, uploaded_file, "application/octet-stream")}
+                    res = requests.post(f"{API_BASE}/upload", files=files)
+                    if res.status_code == 200:
+                        st.success("✅ Database indexed successfully!")
+                        # Refresh schema tables
+                        try:
+                            tables_res = requests.get(f"{API_BASE}/tables", timeout=5).json()
+                            st.session_state.schema_tables = tables_res.get("tables", [])
+                        except:
+                            pass
+                    else:
+                        st.error(f"❌ Upload failed: {res.json().get('detail', 'Unknown error')}")
+                except Exception as e:
+                    st.error(f"❌ Cannot reach API: {str(e)}")
+
+    if st.session_state.schema_tables:
+        with st.expander("Active Tables", expanded=False):
             for t in st.session_state.schema_tables:
                 st.markdown(f"• `{t}`")
+    else:
+        st.warning("No database uploaded. Please upload a SQLite file to start querying.")
             
     st.divider()
     

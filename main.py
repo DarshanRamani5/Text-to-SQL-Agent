@@ -3,29 +3,29 @@ FastAPI application — REST API wrapper around the LangGraph agent.
 
 Endpoints:
     POST /query          — Run the agent on a natural language question
-    GET  /health         — DB + ChromaDB health check
+    GET  /health         — DB + Qdrant health check
     GET  /tables         — List all indexed tables
 """
 
 import logging
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
+import os
+import shutil
+from fastapi import FastAPI, HTTPException, UploadFile, File
 from pydantic import BaseModel, Field
 
 from backend.agent.graph import run_agent
 from backend.db.connection import test_connection
 from backend.rag.retriever import list_indexed_tables
+from backend.rag.schema_indexer import build_schema_index
+from backend.config import UPLOAD_DIR, SQLITE_DB_PATH
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
 )
 logger = logging.getLogger(__name__)
-
-# Suppress annoying ChromaDB telemetry errors
-logging.getLogger("chromadb.telemetry.product.posthog").setLevel(logging.CRITICAL)
 
 app = FastAPI(
     title="Self-Healing Text-to-SQL Agent",
@@ -37,12 +37,15 @@ app = FastAPI(
 )
 
 # Allow Streamlit frontend (local + Render production)
+from fastapi.middleware.cors import CORSMiddleware
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],  # Render assigns dynamic subdomains; wildcard is safe for public read-only API
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 
 # ── Request / Response Models ──────────────────────────────────────────────────
@@ -102,7 +105,7 @@ async def query_endpoint(req: QueryRequest):
     Run the self-healing Text-to-SQL agent on a natural language question.
 
     The agent will:
-    1. Retrieve relevant schema context from ChromaDB
+    1. Retrieve relevant schema context from Qdrant
     2. Generate SQL using the LLM
     3. Execute SQL against PostgreSQL
     4. Self-heal (retry with error context) up to MAX_RETRIES times
@@ -113,7 +116,7 @@ async def query_endpoint(req: QueryRequest):
     try:
         state = run_agent(req.question)
     except RuntimeError as e:
-        # e.g. ChromaDB not indexed yet
+        # e.g. Qdrant not indexed yet
         raise HTTPException(status_code=503, detail=str(e))
     except Exception as e:
         logger.exception("Unexpected agent error")
@@ -133,7 +136,7 @@ async def query_endpoint(req: QueryRequest):
 
 @app.get("/health", response_model=HealthResponse)
 async def health_check():
-    """Check database connectivity and ChromaDB index status."""
+    """Check database connectivity and Qdrant index status."""
     db_ok = test_connection()
     try:
         tables = list_indexed_tables()
@@ -149,9 +152,34 @@ async def health_check():
     )
 
 
+@app.post("/upload")
+async def upload_database(file: UploadFile = File(...)):
+    """Upload a SQLite database, save it, and index it into Qdrant."""
+    if not file.filename.endswith(".sqlite") and not file.filename.endswith(".db"):
+        raise HTTPException(status_code=400, detail="Only .sqlite or .db files are allowed")
+
+    # Read file to check size
+    contents = await file.read()
+    if len(contents) > 50 * 1024 * 1024:  # 50 MB
+        raise HTTPException(status_code=400, detail="File too large. Max 50MB allowed.")
+
+    try:
+        # Save to active path
+        with open(SQLITE_DB_PATH, "wb") as f:
+            f.write(contents)
+
+        # Re-build schema index
+        build_schema_index(force=True)
+
+        return {"status": "success", "message": "Database uploaded and indexed successfully!"}
+    except Exception as e:
+        logger.exception("Upload failed")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.get("/tables")
 async def get_tables():
-    """List all tables currently indexed in ChromaDB."""
+    """List all tables currently indexed in Qdrant."""
     try:
         tables = list_indexed_tables()
         return {"tables": tables, "count": len(tables)}

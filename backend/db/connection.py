@@ -34,8 +34,7 @@ def get_connection() -> Generator[sqlite3.Connection, None, None]:
     """
     if not os.path.exists(SQLITE_DB_PATH):
         raise RuntimeError(
-            f"SQLite database not found at '{SQLITE_DB_PATH}'. "
-            "Run: python -m scripts.setup_chinook"
+            f"No database uploaded. Please upload a SQLite database first."
         )
 
     conn = sqlite3.connect(SQLITE_DB_PATH, check_same_thread=False)
