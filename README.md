@@ -37,7 +37,7 @@ User Query
     Final Answer
 ```
 
-**The key insight:** After a SQL execution error, the agent doesn't start over — it reads the exact PostgreSQL error message, adds it to the LangGraph state, and feeds it back to the SQL Generator. The LLM now knows *what went wrong* and can fix it specifically. This is the **ReAct (Reason → Act → Observe)** loop applied to a real SDE problem.
+**The key insight:** After a SQL execution error, the agent doesn't start over — it reads the exact SQLite error message, adds it to the LangGraph state, and feeds it back to the SQL Generator. The LLM now knows *what went wrong* and can fix it specifically. This is the **ReAct (Reason → Act → Observe)** loop applied to a real SDE problem.
 
 ---
 
@@ -47,7 +47,7 @@ User Query
 sql-agent/
 ├── main.py                    # FastAPI app (REST API)
 ├── requirements.txt
-├── docker-compose.yml         # Spins up PostgreSQL
+
 ├── .env.example               # Copy to .env and fill in
 │
 ├── backend/
@@ -69,7 +69,7 @@ sql-agent/
 │
 ├── scripts/
 │   ├── setup_chinook.py       # Downloads + loads Chinook sample DB
-│   ├── index_schema.py        # Indexes DB schema into ChromaDB
+│   ├── index_schema.py        # Indexes DB schema into Qdrant
 │   └── test_agent.py          # End-to-end smoke tests
 │
 └── data/                      # Downloaded SQL files go here
@@ -137,7 +137,7 @@ Attempt 2: LLM receives the error + original schema context
   LLM writes: SELECT c.FirstName, SUM(i.Total) AS revenue
               FROM Customer c JOIN Invoice i ON c.CustomerId = i.CustomerId
               GROUP BY c.CustomerId ORDER BY revenue DESC LIMIT 5
-  Result: 5 rows ✅
+  Result: 5 rows
 ```
 
 The LangGraph state object accumulates error context across attempts — this is **stateful error recovery**, not just retrying the same prompt.

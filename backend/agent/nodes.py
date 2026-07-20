@@ -8,15 +8,16 @@ Node flow:
     schema_retriever_node
         → sql_generator_node
             → sql_executor_node
-                ─ success → response_formatter_node → END
+                ─ success → result_handler_node → END
                 ─ error, retry_count < MAX_RETRIES → sql_generator_node (loop)
                 ─ error, retry_count >= MAX_RETRIES → max_retry_handler_node → END
 """
 
 import re
-import json
 import logging
 import os
+import uuid
+import pandas as pd
 from typing import Any
 
 from langchain_core.messages import SystemMessage, HumanMessage
@@ -25,6 +26,7 @@ from backend.config import (
     LLM_TEMPERATURE,
     MAX_RETRIES,
     SCHEMA_CHUNKS_TO_RETRIEVE,
+    DOWNLOAD_DIR,
     GOOGLE_API_KEY,
     GEMINI_MODEL,
     OPENROUTER_API_KEY,
@@ -39,8 +41,6 @@ from backend.agent.prompts import (
     SQL_GENERATOR_SYSTEM_PROMPT,
     SQL_GENERATOR_FIRST_ATTEMPT_PROMPT,
     SQL_GENERATOR_RETRY_PROMPT,
-    RESPONSE_FORMATTER_SYSTEM_PROMPT,
-    RESPONSE_FORMATTER_PROMPT,
 )
 from backend.rag.retriever import get_schema_context
 from backend.db.executor import execute_sql
@@ -106,10 +106,23 @@ def _invoke_with_fallback(messages: list, caller: str = "agent"):
             llm = make_llm_func()
             response = llm.invoke(messages)
             
+            # Extract text content — Gemini may return structured parts
+            # e.g. [{'type': 'text', 'text': '...', 'extras': {...}}]
+            content = response.content
+            if isinstance(content, list):
+                # Extract text from structured content parts
+                text_parts = []
+                for part in content:
+                    if isinstance(part, dict) and "text" in part:
+                        text_parts.append(part["text"])
+                    elif isinstance(part, str):
+                        text_parts.append(part)
+                content = "\n".join(text_parts) if text_parts else str(content)
+            
             # Extract actual model name safely
             actual_model = getattr(llm, "model", getattr(llm, "model_name", "unknown"))
             logger.info("[%s] %s succeeded (%s)", caller, provider_name, actual_model)
-            return response.content, f"{provider_name} ({actual_model})"
+            return content, f"{provider_name} ({actual_model})"
             
         except ValueError as e:
             # Missing API key - silently skip to next provider
@@ -120,7 +133,7 @@ def _invoke_with_fallback(messages: list, caller: str = "agent"):
             logger.warning("[%s] %s failed: %s", caller, provider_name, e)
             
             # If rate-limited or quota exhausted, back off for 60 seconds
-            if any(term in err_str for term in ["429", "RESOURCE_EXHAUSTED", "rate_limit_exceeded"]):
+            if any(term in err_str for term in ["429", "RESOURCE_EXHAUSTED", "rate_limit_exceeded", "503", "UNAVAILABLE"]):
                 _provider_skip_until[provider_name] = time.time() + 60
                 logger.warning("[%s] %s rate-limited — skipping for 60s", caller, provider_name)
             continue
@@ -131,14 +144,24 @@ def _invoke_with_fallback(messages: list, caller: str = "agent"):
     )
 
 
-def _extract_sql(raw: str) -> str:
-    """Strip markdown fences, Qwen3 thinking traces, and whitespace from LLM output."""
+def _parse_llm_response(raw: str) -> tuple[str, str]:
+    """Parse the XML tags <sql> and <explanation> from the LLM output."""
+    raw = str(raw) if not isinstance(raw, str) else raw
     # Strip Qwen3 <think>...</think> reasoning blocks
     cleaned = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL | re.IGNORECASE)
-    # Remove ```sql ... ``` or ``` ... ```
-    cleaned = re.sub(r"```(?:sql)?", "", cleaned, flags=re.IGNORECASE)
-    cleaned = cleaned.replace("```", "").strip()
-    return cleaned
+    
+    sql_match = re.search(r"<sql>(.*?)</sql>", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    expl_match = re.search(r"<explanation>(.*?)</explanation>", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    
+    sql = sql_match.group(1).strip() if sql_match else ""
+    expl = expl_match.group(1).strip() if expl_match else ""
+    
+    # Fallback if the LLM forgot tags
+    if not sql:
+        sql = re.sub(r"```(?:sql)?", "", cleaned, flags=re.IGNORECASE)
+        sql = sql.replace("```", "").strip()
+        
+    return sql, expl
 
 
 # ── Node 1: Schema RAG ─────────────────────────────────────────────────────────
@@ -156,11 +179,16 @@ def schema_retriever_node(state: AgentState) -> AgentState:
     )
 
     state["schema_context"] = schema_context
+    
+    # Extract table names from the retrieved schema chunks for a clean summary
+    retrieved_tables = re.findall(r"TABLE:\s*(\S+)", schema_context)
+    table_list = ", ".join(retrieved_tables) if retrieved_tables else "unknown"
+    
     state["steps"].append({
         "node": "Schema Retriever",
         "thought": f"I need to find tables relevant to: '{query}'",
         "action": f"Queried Qdrant vector store (top {SCHEMA_CHUNKS_TO_RETRIEVE} chunks)",
-        "observation": f"Retrieved schema context ({len(schema_context)} chars):\n{schema_context[:400]}...",
+        "observation": f"Retrieved {len(retrieved_tables)} table schema(s): {table_list}",
     })
     return state
 
@@ -202,14 +230,17 @@ def sql_generator_node(state: AgentState) -> AgentState:
     ]
 
     response_text, model_name = _invoke_with_fallback(messages, caller="sql_generator")
-    sql = _extract_sql(response_text)
+    sql, expl = _parse_llm_response(response_text)
 
     state["generated_sql"] = sql
+    if expl:
+        state["sql_explanation"] = expl
+        
     state["execution_error"] = None  # reset error before next execution attempt
     state["steps"].append({
         "node": f"SQL Generator {'(retry #' + str(retry_count) + ')' if is_retry else ''}",
         "thought": thought,
-        "action": f"Called {model_name} to generate SQL",
+        "action": f"Called {model_name} to generate SQL and Explanation",
         "observation": f"Generated SQL:\n{sql}",
     })
     return state
@@ -233,8 +264,8 @@ def sql_executor_node(state: AgentState) -> AgentState:
         state["steps"].append({
             "node": "SQL Executor",
             "thought": "Let me run this SQL against the database.",
-            "action": f"Executed: {sql}",
-            "observation": f"✅ Success — returned {len(rows)} row(s). "
+            "action": "Executed SQL against SQLite",
+            "observation": f"Success — returned {len(rows)} row(s). "
                           f"Columns: {column_names}",
         })
     except Exception as e:
@@ -245,50 +276,59 @@ def sql_executor_node(state: AgentState) -> AgentState:
         state["steps"].append({
             "node": "SQL Executor",
             "thought": "Let me run this SQL against the database.",
-            "action": f"Executed: {sql}",
-            "observation": f"❌ Error (attempt {state['retry_count']}): {error_msg}",
+            "action": "Failed to execute SQL",
+            "observation": f"Error (attempt {state['retry_count']}): {error_msg}",
         })
         logger.warning("[Node] sql_executor error: %s", error_msg)
 
     return state
 
 
-# ── Node 4: Response Formatter ─────────────────────────────────────────────────
-def response_formatter_node(state: AgentState) -> AgentState:
+# ── Node 4: Result Handler ─────────────────────────────────────────────────────
+
+# Maximum rows to return in a single response to avoid payload bloat
+MAX_RESULT_ROWS = 500
+
+def result_handler_node(state: AgentState) -> AgentState:
     """
-    Converts the raw SQL result rows into a natural language answer.
+    Lightweight result handler — passes raw query results directly
+    to the frontend and uses an LLM to generate a natural language
+    explanation of the SQL query.
+
+    Caps results at MAX_RESULT_ROWS to prevent oversized responses.
     """
-    logger.info("[Node] response_formatter")
+    logger.info("[Node] result_handler")
 
     rows = state.get("execution_result") or []
-    row_count = len(rows)
+    total_rows = len(rows)
 
-    # Build a compact preview of results for the LLM (cap at 10 rows)
-    preview_rows = rows[:10]
-    result_preview = json.dumps(preview_rows, indent=2, default=str)
+    # 1. Format result summary
+    if total_rows > MAX_RESULT_ROWS:
+        os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+        filename = f"result_{uuid.uuid4().hex[:8]}.csv"
+        filepath = os.path.join(DOWNLOAD_DIR, filename)
+        
+        # Write full dataset to CSV
+        pd.DataFrame(rows).to_csv(filepath, index=False)
+        state["csv_download_path"] = filename
+        
+        # Slice for API response
+        state["execution_result"] = rows[:MAX_RESULT_ROWS]
+        
+        state["final_answer"] = (
+            f"Query executed successfully. Showing {MAX_RESULT_ROWS} of {total_rows} total rows in the UI. "
+            "Download the CSV for the complete dataset."
+        )
+    else:
+        state["csv_download_path"] = None
+        state["final_answer"] = f"Query executed successfully. Returned {total_rows} row(s)."
 
-    prompt = RESPONSE_FORMATTER_PROMPT.format(
-        user_query=state["user_query"],
-        generated_sql=state["generated_sql"],
-        row_count=row_count,
-        result_preview=result_preview,
-    )
-
-    messages = [
-        SystemMessage(content=RESPONSE_FORMATTER_SYSTEM_PROMPT),
-        HumanMessage(content=prompt),
-    ]
-
-    response_text, model_name = _invoke_with_fallback(messages, caller="response_formatter")
-    answer = response_text.strip()
-
-    state["final_answer"] = answer
     state["is_success"] = True
     state["steps"].append({
-        "node": "Response Formatter",
-        "thought": "I have the query results. Let me explain them in plain English.",
-        "action": f"Formatted {row_count} rows into a natural language response (via {model_name})",
-        "observation": answer,
+        "node": "Result Handler",
+        "thought": "SQL executed successfully. Passing results directly to the frontend.",
+        "action": f"Collected {total_rows} row(s) from the database",
+        "observation": state.get("sql_explanation", "No explanation generated."),
     })
     return state
 

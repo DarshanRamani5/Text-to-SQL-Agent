@@ -5,9 +5,9 @@ services:
     env: python
     region: ohio
     plan: free
-    # During the build phase, we install dependencies, download the SQLite database, 
-    # and build the ChromaDB vector index. Because this happens in the build phase,
-    # the data persists across free-tier sleep cycles!
+    # During deployment, this script will download the SQLite DB,
+    # and build the Qdrant vector index. Because this happens in the build phase,
+    # the server boots instantly with vector search already primed.
     buildCommand: |
       pip install -r requirements.txt
       python -m scripts.setup_chinook

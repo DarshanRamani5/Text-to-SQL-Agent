@@ -61,7 +61,7 @@ st.divider()
 # Check Backend API
 api_status = "outage"
 db_status = "outage"
-chroma_status = "outage"
+qdrant_status = "outage"
 indexed_tables = 0
 
 with st.spinner("Checking backend health (may take 30-60s if backend is waking up on Render free tier)..."):
@@ -73,9 +73,9 @@ with st.spinner("Checking backend health (may take 30-60s if backend is waking u
             api_status = "operational"
             if data.get("database"):
                 db_status = "operational"
-            if data.get("chroma_tables_indexed", 0) > 0:
-                chroma_status = "operational"
-                indexed_tables = data.get("chroma_tables_indexed")
+            if data.get("qdrant_tables_indexed", 0) > 0:
+                qdrant_status = "operational"
+                indexed_tables = data.get("qdrant_tables_indexed")
             break  # success — stop retrying
         except Exception:
             import time
@@ -85,26 +85,26 @@ with st.spinner("Checking backend health (may take 30-60s if backend is waking u
 overall_status = "operational"
 if api_status == "outage" or db_status == "outage":
     overall_status = "outage"
-elif chroma_status == "outage":
+elif qdrant_status == "outage":
     overall_status = "degraded"
 
 if overall_status == "operational":
     st.markdown("""
     <div style="background-color: rgba(166, 227, 161, 0.1); border: 1px solid #a6e3a1; border-radius: 8px; padding: 20px; text-align: center; margin-bottom: 30px;">
-        <h2 style="color: #a6e3a1 !important; margin: 0;">✅ All Core Systems Operational</h2>
+        <h2 style="color: #a6e3a1 !important; margin: 0;">All Core Systems Operational</h2>
     </div>
     """, unsafe_allow_html=True)
 elif overall_status == "degraded":
     st.markdown("""
     <div style="background-color: rgba(250, 179, 135, 0.1); border: 1px solid #fab387; border-radius: 8px; padding: 20px; text-align: center; margin-bottom: 30px;">
-        <h2 style="color: #fab387 !important; margin: 0;">⚠️ Degraded Performance</h2>
+        <h2 style="color: #fab387 !important; margin: 0;">Degraded Performance</h2>
         <p style="color: #fab387; margin-top: 5px;">Some non-critical systems are offline.</p>
     </div>
     """, unsafe_allow_html=True)
 else:
     st.markdown("""
     <div style="background-color: rgba(243, 139, 168, 0.1); border: 1px solid #f38ba8; border-radius: 8px; padding: 20px; text-align: center; margin-bottom: 30px;">
-        <h2 style="color: #f38ba8 !important; margin: 0;">❌ Partial System Outage</h2>
+        <h2 style="color: #f38ba8 !important; margin: 0;">Partial System Outage</h2>
         <p style="color: #f38ba8; margin-top: 5px;">Critical components are currently offline.</p>
     </div>
     """, unsafe_allow_html=True)
@@ -138,15 +138,16 @@ with col1:
     </div>
     """, unsafe_allow_html=True)
 
-    # ChromaDB
-    badge_class = "badge-op" if chroma_status == "operational" else "badge-deg"
-    border_class = "status-operational" if chroma_status == "operational" else "status-degraded"
-    status_text = "Operational" if chroma_status == "operational" else "Empty / Offline"
+    # Qdrant
+    badge_class = "badge-op" if qdrant_status == "operational" else "badge-deg"
+    border_class = "status-operational" if qdrant_status == "operational" else "status-degraded"
+    status_text = "Operational" if qdrant_status == "operational" else "Empty / Offline"
+
     st.markdown(f"""
     <div class="status-card {border_class}">
         <span class="status-badge {badge_class}">{status_text}</span>
-        <div class="status-title">Schema Vector Store</div>
-        <div class="status-subtitle">{indexed_tables} tables currently indexed in ChromaDB</div>
+        <div class="status-title">Vector Database (Qdrant)</div>
+        <div class="status-subtitle">{indexed_tables} tables currently indexed in Qdrant</div>
     </div>
     """, unsafe_allow_html=True)
 

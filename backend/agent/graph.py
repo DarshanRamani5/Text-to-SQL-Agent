@@ -20,11 +20,11 @@ Graph topology:
                │         │      │                          │
                │      error  success                       │
                │   retry<3  │                              │
-               └───────────┘   ┌───────────┐              │
-                               │ formatter │               │
-                               └─────┬─────┘              │
-                               error │ retry≥3             │
-                               ┌─────▼──────────┐         │
+               └───────────┘   ┌────────────────┐         │
+                               │ result_handler │          │
+                               └──────┬─────────┘         │
+                               error  │ retry≥3            │
+                               ┌──────▼─────────┐         │
                                │ max_retry_hdlr │─────────┘
                                └────────────────┘
 """
@@ -36,7 +36,7 @@ from backend.agent.nodes import (
     schema_retriever_node,
     sql_generator_node,
     sql_executor_node,
-    response_formatter_node,
+    result_handler_node,
     max_retry_handler_node,
     should_retry_or_succeed,
 )
@@ -50,7 +50,7 @@ def build_graph() -> StateGraph:
     workflow.add_node("schema_retriever", schema_retriever_node)
     workflow.add_node("sql_generator", sql_generator_node)
     workflow.add_node("sql_executor", sql_executor_node)
-    workflow.add_node("response_formatter", response_formatter_node)
+    workflow.add_node("result_handler", result_handler_node)
     workflow.add_node("max_retry_handler", max_retry_handler_node)
 
     # ── Entry point ────────────────────────────────────────────────────────────
@@ -59,7 +59,7 @@ def build_graph() -> StateGraph:
     # ── Static edges ───────────────────────────────────────────────────────────
     workflow.add_edge("schema_retriever", "sql_generator")
     workflow.add_edge("sql_generator", "sql_executor")
-    workflow.add_edge("response_formatter", END)
+    workflow.add_edge("result_handler", END)
     workflow.add_edge("max_retry_handler", END)
 
     # ── Conditional edge (self-healing loop) ───────────────────────────────────
@@ -67,7 +67,7 @@ def build_graph() -> StateGraph:
         "sql_executor",
         should_retry_or_succeed,
         {
-            "success": "response_formatter",
+            "success": "result_handler",
             "retry": "sql_generator",        # ← the self-healing loop
             "max_retries": "max_retry_handler",
         },

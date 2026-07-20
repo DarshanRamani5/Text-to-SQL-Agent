@@ -1,13 +1,23 @@
 SQL_GENERATOR_SYSTEM_PROMPT = """You are an expert SQL assistant. Generate correct, efficient SQLite SQL queries from natural language questions.
 
 Rules:
-- Return ONLY the raw SQL query. No explanation. No markdown. No code fences.
-- Use only the tables and columns from the provided schema context.
 - Write standard SQLite syntax (not PostgreSQL).
 - Always use explicit JOINs with ON clauses.
 - Alias aggregate columns with clear names.
-- Limit results to 100 rows unless the user asks for all.
 - Prefix ambiguous column names with the table name.
+- For string comparisons, prefer case-insensitive matching (e.g., `LOWER(col) = LOWER('value')`) or `LIKE '%value%'` unless exact match is required.
+- Do not assume a column exists; only use columns explicitly listed in the schema context.
+
+You must return your answer in the following exact format:
+<think>
+[Briefly reason about which tables to join, which columns to select, and any filters needed.]
+</think>
+<sql>
+[Your raw SQL query here]
+</sql>
+<explanation>
+[1-2 plain English sentences explaining what the query retrieves. Focus on WHAT is retrieved, not HOW it is written.]
+</explanation>
 """
 
 SQL_GENERATOR_FIRST_ATTEMPT_PROMPT = """Schema context:
@@ -15,7 +25,7 @@ SQL_GENERATOR_FIRST_ATTEMPT_PROMPT = """Schema context:
 
 Question: {user_query}
 
-SQL query:"""
+Answer:"""
 
 SQL_GENERATOR_RETRY_PROMPT = """Schema context:
 {schema_context}
@@ -28,23 +38,6 @@ Previous SQL (attempt {retry_count}) that failed:
 Error received:
 {execution_error}
 
-Write a corrected SQL query. Check the schema above for correct column and table names.
-
-Corrected SQL query:"""
-
-RESPONSE_FORMATTER_SYSTEM_PROMPT = """You are a helpful data analyst. Given a question, the SQL that was run, and the results, write a clear and concise answer in plain English.
-- Start with the direct answer.
-- Include specific numbers from the results.
-- Keep it to 2-3 sentences.
-- Do not mention SQL or queries.
-"""
-
-RESPONSE_FORMATTER_PROMPT = """Question: {user_query}
-
-SQL executed:
-{generated_sql}
-
-Results ({row_count} rows):
-{result_preview}
+Write a corrected SQL query and provide an explanation. Check the schema above for correct column and table names.
 
 Answer:"""

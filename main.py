@@ -13,13 +13,14 @@ from typing import Any
 import os
 import shutil
 from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from backend.agent.graph import run_agent
 from backend.db.connection import test_connection
 from backend.rag.retriever import list_indexed_tables
 from backend.rag.schema_indexer import build_schema_index
-from backend.config import UPLOAD_DIR, SQLITE_DB_PATH
+from backend.config import UPLOAD_DIR, SQLITE_DB_PATH, DOWNLOAD_DIR
 
 logging.basicConfig(
     level=logging.INFO,
@@ -69,6 +70,8 @@ class QueryResponse(BaseModel):
     question: str
     final_answer: str
     generated_sql: str
+    sql_explanation: str
+    csv_download_url: str | None = None
     column_names: list[str]
     rows: list[dict[str, Any]]
     retry_count: int
@@ -79,7 +82,7 @@ class QueryResponse(BaseModel):
 class HealthResponse(BaseModel):
     status: str
     database: bool
-    chroma_tables_indexed: int
+    qdrant_tables_indexed: int
 
 
 # ── Routes ─────────────────────────────────────────────────────────────────────
@@ -107,9 +110,9 @@ async def query_endpoint(req: QueryRequest):
     The agent will:
     1. Retrieve relevant schema context from Qdrant
     2. Generate SQL using the LLM
-    3. Execute SQL against PostgreSQL
+    3. Execute SQL against SQLite
     4. Self-heal (retry with error context) up to MAX_RETRIES times
-    5. Format a natural language response
+    5. Return raw query results directly (no LLM formatting)
     """
     logger.info("Received query: '%s'", req.question)
 
@@ -122,16 +125,32 @@ async def query_endpoint(req: QueryRequest):
         logger.exception("Unexpected agent error")
         raise HTTPException(status_code=500, detail=f"Agent error: {str(e)}")
 
+    csv_url = None
+    if state.get("csv_download_path"):
+        # The frontend uses this to generate the download link
+        # It's an absolute path to the backend API endpoint
+        csv_url = f"/download/{state['csv_download_path']}"
+
     return QueryResponse(
         question=req.question,
         final_answer=state["final_answer"],
         generated_sql=state.get("generated_sql", ""),
+        sql_explanation=state.get("sql_explanation", ""),
+        csv_download_url=csv_url,
         column_names=state.get("column_names", []),
         rows=state.get("execution_result") or [],
         retry_count=state.get("retry_count", 0),
         is_success=state.get("is_success", False),
         steps=[StepTrace(**s) for s in state.get("steps", [])],
     )
+
+@app.get("/download/{filename}")
+async def download_csv(filename: str):
+    """Serve a generated CSV file."""
+    file_path = os.path.join(DOWNLOAD_DIR, filename)
+    if not os.path.exists(file_path):
+        raise HTTPException(status_code=404, detail="File not found or expired")
+    return FileResponse(file_path, media_type="text/csv", filename=filename)
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -140,15 +159,15 @@ async def health_check():
     db_ok = test_connection()
     try:
         tables = list_indexed_tables()
-        chroma_count = len(tables)
+        qdrant_count = len(tables)
     except Exception:
-        chroma_count = 0
+        qdrant_count = 0
 
     status = "ok" if db_ok else "degraded"
     return HealthResponse(
         status=status,
         database=db_ok,
-        chroma_tables_indexed=chroma_count,
+        qdrant_tables_indexed=qdrant_count,
     )
 
 

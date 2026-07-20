@@ -40,6 +40,8 @@ class AgentState(TypedDict):
     # Final formatted answer to return to the user
     final_answer: str
     column_names: List[str]
+    sql_explanation: str
+    csv_download_path: Optional[str]
 
     # Did we succeed?
     is_success: bool

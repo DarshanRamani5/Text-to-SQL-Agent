@@ -1,5 +1,5 @@
 """
-CLI script — indexes PostgreSQL schema into ChromaDB.
+CLI script — indexes SQLite schema into Qdrant.
 
 Usage:
     python -m scripts.index_schema           # normal run (skip if already indexed)
@@ -14,9 +14,8 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-8s | %(message)s",
 )
-# Mute ChromaDB telemetry noise — the posthog client has a known bug in 0.5.x
-logging.getLogger("chromadb.telemetry.product.posthog").setLevel(logging.CRITICAL)
-logging.getLogger("chromadb").setLevel(logging.WARNING)
+# (Optional) Mute telemetry noise if Qdrant client uses it
+# logging.getLogger("qdrant_client").setLevel(logging.WARNING)
 
 from backend.db.connection import test_connection
 from backend.rag.schema_indexer import build_schema_index
@@ -24,7 +23,7 @@ from backend.rag.retriever import list_indexed_tables
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Index database schema into ChromaDB")
+    parser = argparse.ArgumentParser(description="Index database schema into Qdrant")
     parser.add_argument(
         "--force",
         action="store_true",

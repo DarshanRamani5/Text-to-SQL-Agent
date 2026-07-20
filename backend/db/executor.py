@@ -24,7 +24,6 @@ _FORBIDDEN = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
-MAX_ROWS = 500
 
 
 def _is_safe(sql: str) -> bool:
@@ -58,7 +57,7 @@ def execute_sql(sql: str) -> Tuple[List[Dict[str, Any]], List[str]]:
 
     with get_connection() as conn:
         cur = conn.execute(sql)
-        raw_rows = cur.fetchmany(MAX_ROWS)
+        raw_rows = cur.fetchall()
         # dict_factory already applied in connection.py
         column_names = [desc[0] for desc in cur.description] if cur.description else []
 

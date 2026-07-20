@@ -9,6 +9,7 @@ Run once:
 """
 
 import logging
+import re
 from typing import List
 
 from qdrant_client import QdrantClient
@@ -47,18 +48,34 @@ def _get_foreign_keys(table_name: str) -> List[dict]:
     with get_connection() as conn:
         cur = conn.execute(f'PRAGMA foreign_key_list("{table_name}");')
         return cur.fetchall()
-    # Returns: id, seq, table, from, to, on_update, on_delete, match
-
-
-def _get_sample_rows(table_name: str, n: int = 3) -> List[dict]:
-    """Return a few sample rows for grounding context."""
+def _get_categorical_values(table_name: str, column_name: str) -> List[str]:
+    """Fetch distinct values for low-cardinality columns (enums)."""
     try:
         with get_connection() as conn:
-            cur = conn.execute(f'SELECT * FROM "{table_name}" LIMIT {n};')
-            return cur.fetchall()
+            # 1. Formal method: Extract ENUM from SQLite CHECK constraints
+            cur = conn.execute(f"SELECT sql FROM sqlite_master WHERE type='table' AND name='{table_name}';")
+            row = cur.fetchone()
+            if row and row["sql"]:
+                # Matches: CHECK (column_name IN ('val1', 'val2'))
+                pattern = rf"CHECK\s*\(\s*[\"']?{column_name}[\"']?\s+IN\s*\((.*?)\)\s*\)"
+                match = re.search(pattern, row["sql"], re.IGNORECASE)
+                if match:
+                    values_str = match.group(1)
+                    # Split by comma and strip quotes/spaces
+                    values = [v.strip(" '\"") for v in values_str.split(',')]
+                    return values
+            
+            # 2. Heuristic fallback: Auto-profiling distinct values
+            cur = conn.execute(f'SELECT COUNT(DISTINCT "{column_name}") FROM "{table_name}";')
+            count = cur.fetchone()[0]
+            
+            if 0 < count <= 10:
+                cur = conn.execute(f'SELECT DISTINCT "{column_name}" FROM "{table_name}" WHERE "{column_name}" IS NOT NULL LIMIT 10;')
+                return [str(row[0]) for row in cur.fetchall()]
     except Exception as e:
-        logger.warning("Could not fetch sample rows for %s: %s", table_name, e)
-        return []
+        logger.warning("Could not fetch categorical values for %s.%s: %s", table_name, column_name, e)
+    return []
+
 
 
 def _build_schema_chunk(table_name: str) -> str:
@@ -68,7 +85,6 @@ def _build_schema_chunk(table_name: str) -> str:
     """
     columns = _get_columns(table_name)
     foreign_keys = _get_foreign_keys(table_name)
-    sample_rows = _get_sample_rows(table_name)
 
     # Build FK map: column_name → {foreign_table, foreign_column}
     fk_map = {fk["from"]: fk for fk in foreign_keys}
@@ -81,8 +97,14 @@ def _build_schema_chunk(table_name: str) -> str:
         if col["name"] in fk_map:
             fk = fk_map[col["name"]]
             fk_note = f" → FK to {fk['table']}.{fk['to']}"
+        
+        enum_note = ""
+        enum_values = _get_categorical_values(table_name, col["name"])
+        if enum_values:
+            enum_note = f" [Allowed values: {', '.join(enum_values)}]"
+            
         lines.append(
-            f"  - {col['name']} ({col['type']}, {null_note}{pk_note}){fk_note}"
+            f"  - {col['name']} ({col['type']}, {null_note}{pk_note}){fk_note}{enum_note}"
         )
 
     if foreign_keys:
@@ -91,15 +113,6 @@ def _build_schema_chunk(table_name: str) -> str:
             lines.append(
                 f"  - {table_name}.{fk['from']} references {fk['table']}.{fk['to']}"
             )
-
-    if sample_rows:
-        lines.append("SAMPLE ROWS (first 3):")
-        for row in sample_rows:
-            truncated = {
-                k: (str(v)[:50] if v is not None else "NULL")
-                for k, v in row.items()
-            }
-            lines.append(f"  {truncated}")
 
     return "\n".join(lines)
 
@@ -174,7 +187,7 @@ def build_schema_index(force: bool = False) -> None:
         collection_name=QDRANT_COLLECTION_NAME,
         points=points,
     )
-    logger.info("✅ Indexed %d schema chunks into Qdrant Cloud.", len(documents))
+    logger.info("Indexed %d schema chunks into Qdrant Cloud.", len(documents))
 
 
 if __name__ == "__main__":

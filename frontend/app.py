@@ -187,7 +187,7 @@ with st.sidebar:
                     files = {"file": (uploaded_file.name, uploaded_file, "application/octet-stream")}
                     res = requests.post(f"{API_BASE}/upload", files=files)
                     if res.status_code == 200:
-                        st.success("✅ Database indexed successfully!")
+                        st.success("Database indexed successfully!")
                         # Refresh schema tables
                         try:
                             tables_res = requests.get(f"{API_BASE}/tables", timeout=5).json()
@@ -195,9 +195,9 @@ with st.sidebar:
                         except:
                             pass
                     else:
-                        st.error(f"❌ Upload failed: {res.json().get('detail', 'Unknown error')}")
+                        st.error(f"Upload failed: {res.json().get('detail', 'Unknown error')}")
                 except Exception as e:
-                    st.error(f"❌ Cannot reach API: {str(e)}")
+                    st.error(f"Cannot reach API: {str(e)}")
 
     if st.session_state.schema_tables:
         with st.expander("Active Tables", expanded=False):
@@ -215,9 +215,9 @@ with st.sidebar:
         try:
             res = requests.get(f"{api_url}/health", timeout=5).json()
             if res["database"]:
-                st.success("✅ Database connected")
+                st.success("Database connected")
             else:
-                st.error("❌ Database unreachable")
+                st.error("Database unreachable")
         except Exception as e:
             st.error(f"API unreachable: {e}")
 
@@ -257,11 +257,14 @@ for msg in st.session_state.messages:
             # Assistant response card
             st.markdown(msg["content"], unsafe_allow_html=True)
             
-            # Show Data Table
+            # Show Data Table (directly, not in expander)
             if "data" in msg and msg["data"]:
-                with st.expander("📊 Data Results", expanded=True):
-                    df = pd.DataFrame(msg["data"])
-                    st.dataframe(df, use_container_width=True, hide_index=True)
+                df = pd.DataFrame(msg["data"])
+                st.dataframe(df.head(500), use_container_width=True, hide_index=True)
+                
+                if msg.get("csv_download_url"):
+                    st.markdown(f'<a href="{api_url}{msg["csv_download_url"]}" target="_blank" style="display: inline-block; padding: 0.5rem 1rem; background-color: #313244; color: #cdd6f4; text-decoration: none; border-radius: 4px; border: 1px solid #45475a;">⬇ Download Complete CSV</a>', unsafe_allow_html=True)
+                else:
                     csv = df.to_csv(index=False)
                     st.download_button(
                         "⬇ Download CSV",
@@ -276,16 +279,30 @@ for msg in st.session_state.messages:
                 with st.expander("💻 SQL Code", expanded=False):
                     st.code(msg["sql"], language="sql")
                     
+            # Show SQL Explanation
+            if "sql_explanation" in msg and msg["sql_explanation"]:
+                st.markdown(f"""
+<div style="margin-top: 15px; padding: 15px; background: rgba(30, 30, 46, 0.5); border: 1px solid #313244; border-radius: 8px;">
+    <h4 style="margin-top: 0; margin-bottom: 10px; color: #cba6f7;">🔍 Query Explanation</h4>
+    <p style="margin-bottom: 15px; color: #cdd6f4;">{msg["sql_explanation"]}</p>
+    <div style="border-left: 4px solid #f9e2af; padding-left: 15px; margin-bottom: 0;">
+        <p style="margin: 0; color: #a6adc8; font-size: 0.9em; font-style: italic;">
+            <strong>Note:</strong> Please review this explanation to verify there is no misconception. If you don't expect this, please try again with a clear and more elaborated query.
+        </p>
+    </div>
+</div>
+""", unsafe_allow_html=True)
+                    
             # Show reasoning trace expander
             if "steps" in msg and msg["steps"]:
-                with st.expander(" Reasoning Trace", expanded=False):
+                with st.expander("🧠 Reasoning Trace", expanded=False):
                     for i, step in enumerate(msg["steps"]):
-                        is_error = "❌" in step.get("observation", "")
+                        is_error = "Error (attempt" in step.get("observation", "")
                         is_retry = "retry" in step.get("node", "").lower()
                         color_class = "step-error" if is_error else "step-text"
                         st.markdown(f'''
                         <div class="step-card">
-                            <div class="step-node">{"🔄 " if is_retry else ""}{i+1}. {step["node"]}</div>
+                            <div class="step-node">{"Self-Healed: " if is_retry else ""}{i+1}. {step["node"]}</div>
                             <div class="step-label">Thought</div>
                             <div class="step-text">{step["thought"]}</div>
                             <div class="step-label">Action</div>
@@ -316,7 +333,7 @@ if prompt:
         backend_alive = _wake_up_backend(api_url)
         if not backend_alive:
             err_msg = (
-                "❌ **Backend is not responding.** The server took too long to wake up.\n\n"
+                "**Backend is not responding.** The server took too long to wake up.\n\n"
                 "On Render's free tier, the backend can take up to 60 seconds after a period of inactivity. "
                 "Please wait 30 seconds and try again."
             )
@@ -335,26 +352,29 @@ if prompt:
                 response.raise_for_status()
                 data = response.json()
                 
-                # Render content
+                # Render status badge
                 content_prefix = ""
                 if data["is_success"]:
                     if data["retry_count"] > 0:
-                        content_prefix = f'<span class="retry-badge">🔄 Self-healed ({data["retry_count"]} retries)</span><br><br>'
+                        content_prefix = f'<span class="retry-badge">Self-healed ({data["retry_count"]} retries)</span><br><br>'
                     else:
-                        content_prefix = f'<span class="success-badge">✅ Success</span><br><br>'
+                        content_prefix = f'<span class="success-badge">Success</span><br><br>'
                 else:
-                    content_prefix = f'<span class="error-badge">❌ Failed ({data["retry_count"]} retries)</span><br><br>'
+                    content_prefix = f'<span class="error-badge">Failed ({data["retry_count"]} retries)</span><br><br>'
                 
-                answer = data.get("final_answer", "Error generating answer.")
+                answer = data.get("final_answer", "No results found.")
                 
-                # Display text
+                # Display status + summary
                 st.markdown(content_prefix + answer, unsafe_allow_html=True)
                 
-                # Data Table
+                # Data Table (primary display — shown directly, not behind an expander)
                 if data.get("rows"):
-                    with st.expander("📊 Data Results", expanded=True):
-                        df = pd.DataFrame(data["rows"])
-                        st.dataframe(df, use_container_width=True, hide_index=True)
+                    df = pd.DataFrame(data["rows"])
+                    st.dataframe(df.head(500), use_container_width=True, hide_index=True)
+                    
+                    if data.get("csv_download_url"):
+                        st.markdown(f'<a href="{api_url}{data["csv_download_url"]}" target="_blank" style="display: inline-block; padding: 0.5rem 1rem; background-color: #313244; color: #cdd6f4; text-decoration: none; border-radius: 4px; border: 1px solid #45475a;">⬇ Download Complete CSV</a>', unsafe_allow_html=True)
+                    else:
                         csv = df.to_csv(index=False)
                         st.download_button(
                             "⬇ Download CSV",
@@ -369,16 +389,30 @@ if prompt:
                     with st.expander("💻 SQL Code", expanded=False):
                         st.code(data["generated_sql"], language="sql")
                         
+                # SQL Explanation
+                if data.get("sql_explanation"):
+                    st.markdown(f"""
+<div style="margin-top: 15px; padding: 15px; background: rgba(30, 30, 46, 0.5); border: 1px solid #313244; border-radius: 8px;">
+    <h4 style="margin-top: 0; margin-bottom: 10px; color: #cba6f7;">🔍 Query Explanation</h4>
+    <p style="margin-bottom: 15px; color: #cdd6f4;">{data["sql_explanation"]}</p>
+    <div style="border-left: 4px solid #f9e2af; padding-left: 15px; margin-bottom: 0;">
+        <p style="margin: 0; color: #a6adc8; font-size: 0.9em; font-style: italic;">
+            <strong>Note:</strong> Please review this explanation to verify there is no misconception. If you don't expect this, please try again with a clear and more elaborated query.
+        </p>
+    </div>
+</div>
+""", unsafe_allow_html=True)
+                        
                 # Reasoning Trace
                 if data.get("steps"):
-                    with st.expander(" Reasoning Trace", expanded=False):
+                    with st.expander("🧠 Reasoning Trace", expanded=False):
                         for i, step in enumerate(data["steps"]):
-                            is_error = "❌" in step.get("observation", "")
+                            is_error = "Error (attempt" in step.get("observation", "")
                             is_retry = "retry" in step.get("node", "").lower()
                             color_class = "step-error" if is_error else "step-text"
                             st.markdown(f'''
                             <div class="step-card">
-                                <div class="step-node">{"🔄 " if is_retry else ""}{i+1}. {step["node"]}</div>
+                                <div class="step-node">{"Self-Healed: " if is_retry else ""}{i+1}. {step["node"]}</div>
                                 <div class="step-label">Thought</div>
                                 <div class="step-text">{step["thought"]}</div>
                                 <div class="step-label">Action</div>
@@ -392,8 +426,10 @@ if prompt:
                 st.session_state.messages.append({
                     "role": "assistant",
                     "content": content_prefix + answer,
-                    "sql": data.get("generated_sql"),
                     "data": data.get("rows"),
+                    "csv_download_url": data.get("csv_download_url"),
+                    "sql": data.get("generated_sql"),
+                    "sql_explanation": data.get("sql_explanation"),
                     "steps": data.get("steps"),
                     "id": len(st.session_state.messages)
                 })
@@ -407,11 +443,10 @@ if prompt:
                 st.error(err_msg)
                 st.session_state.messages.append({"role": "assistant", "content": err_msg})
             except requests.exceptions.ConnectionError:
-                err_msg = "❌ **Cannot reach the API.** The backend server may have crashed. Please check the backend logs on Render."
+                err_msg = "**Cannot reach the API.** The backend server may have crashed. Please check the backend logs on Render."
                 st.error(err_msg)
                 st.session_state.messages.append({"role": "assistant", "content": err_msg})
             except requests.exceptions.HTTPError as e:
-                err_msg = f"❌ **API error {response.status_code}:** {response.json().get('detail', str(e))}"
+                err_msg = f"**API error {response.status_code}:** {response.json().get('detail', str(e))}"
                 st.error(err_msg)
                 st.session_state.messages.append({"role": "assistant", "content": err_msg})
-
